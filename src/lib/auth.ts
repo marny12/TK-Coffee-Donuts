@@ -1,4 +1,7 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { sessionSigningSecret } from '@/lib/auth-config';
+
+export { sessionSigningConfigured } from '@/lib/auth-config';
 
 export const ACCESS_COOKIE = 'tk_access';
 export const ADMIN_COOKIE = 'tk_admin';
@@ -18,9 +21,13 @@ export function verifyPasswordHash(password: string, stored: string | undefined)
   if (!stored?.startsWith('scrypt:')) return false;
   const [, salt, expected] = stored.split(':');
   if (!salt || !expected) return false;
-  const actual = scryptSync(password, salt, 64);
-  const expectedBuffer = Buffer.from(expected, 'base64url');
-  return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+  try {
+    const actual = scryptSync(password, salt, 64);
+    const expectedBuffer = Buffer.from(expected, 'base64url');
+    return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+  } catch {
+    return false;
+  }
 }
 
 export type PasswordCheck = { ok: true; mode: 'env' | 'dev-placeholder' } | { ok: false; mode: 'locked' | 'wrong' };
@@ -59,14 +66,6 @@ export interface SessionPayload {
   exp: number;
 }
 
-function signingSecret(): string {
-  if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
-  if (process.env.NODE_ENV !== 'production') return 'tk-local-development-signing-secret';
-  // Production last-mile setup sets AUTH_SECRET. This derivation only keeps a misconfigured
-  // deployment from becoming unsigned; it is not a substitute for setting AUTH_SECRET.
-  return `${process.env.SITE_ACCESS_PASSWORD_HASH ?? ''}:${process.env.ADMIN_PASSWORD_HASH ?? ''}:${process.env.SITE_ACCESS_PASSWORD ?? ''}:${process.env.ADMIN_PASSWORD ?? ''}:tk`;
-}
-
 async function hmacKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
@@ -76,19 +75,21 @@ function base64urlJson(value: unknown): string {
 }
 
 export async function createToken(payload: Omit<SessionPayload, 'exp'>, days = 30): Promise<string> {
+  const secret = sessionSigningSecret();
+  if (!secret) throw new Error('Session signing is not configured.');
   const body: SessionPayload = { ...payload, exp: Math.floor(Date.now() / 1000) + days * 24 * 60 * 60 };
   const encoded = base64urlJson(body);
-  const key = await hmacKey(signingSecret());
+  const key = await hmacKey(secret);
   const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(encoded));
   return `${encoded}.${Buffer.from(signature).toString('base64url')}`;
 }
 
 export async function verifyToken(token: string | undefined, role?: SessionPayload['role']): Promise<SessionPayload | null> {
-  if (!token) return null;
+  const secret = sessionSigningSecret();
+  if (!secret || !token || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) return null;
   const [encoded, signature] = token.split('.');
-  if (!encoded || !signature) return null;
   try {
-    const key = await hmacKey(signingSecret());
+    const key = await hmacKey(secret);
     const ok = await crypto.subtle.verify(
       'HMAC',
       key,
@@ -96,8 +97,9 @@ export async function verifyToken(token: string | undefined, role?: SessionPaylo
       new TextEncoder().encode(encoded),
     );
     if (!ok) return null;
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload | null;
+    if (!payload || !['access', 'admin', 'customer'].includes(payload.role)) return null;
+    if (!Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) return null;
     if (role && payload.role !== role) return null;
     return payload;
   } catch {

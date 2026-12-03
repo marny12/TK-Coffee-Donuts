@@ -1,4 +1,4 @@
-import { CUSTOMER_COOKIE, cookieOptions, createToken, hashPassword, verifyPasswordHash } from '@/lib/auth';
+import { CUSTOMER_COOKIE, cookieOptions, createToken, hashPassword, sessionSigningConfigured, verifyPasswordHash } from '@/lib/auth';
 import { updateState } from '@/lib/store';
 import type { Customer } from '@/lib/types';
 import { NextResponse } from 'next/server';
@@ -13,12 +13,18 @@ interface CustomerRequest {
   password?: string;
 }
 
-const clean = (value: string | undefined, max = 120): string => (value ?? '').trim().slice(0, max);
+const clean = (value: unknown, max = 120): string => typeof value === 'string' ? value.trim().slice(0, max) : '';
 
 export async function POST(request: Request) {
-  const body = (await request.json().catch(() => ({}))) as CustomerRequest;
+  if (!sessionSigningConfigured()) {
+    return NextResponse.json({ error: 'Customer sign-in is temporarily unavailable. You can check out as a guest.' }, { status: 503 });
+  }
+  const body = (await request.json().catch(() => null)) as CustomerRequest | null;
+  if (!body || !['login', 'register'].includes(body.mode) || typeof body.password !== 'string' || body.password.length > 1024) {
+    return NextResponse.json({ error: 'Use valid account details to sign in or register.' }, { status: 400 });
+  }
   const email = clean(body.email).toLowerCase();
-  const password = body.password ?? '';
+  const password = body.password;
   if (!email.includes('@') || password.length < 6) {
     return NextResponse.json({ error: 'Use a valid email and a password of at least 6 characters.' }, { status: 400 });
   }

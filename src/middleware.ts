@@ -1,16 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { sessionSigningSecret } from '@/lib/auth-config';
 
-const ALWAYS_ALLOWED = ['/maintenance', '/access', '/robots.txt', '/favicon.ico', '/logo.png'];
+const ALWAYS_ALLOWED = ['/maintenance', '/access', '/robots.txt', '/favicon.ico', '/logo.png', '/assets/tk-logo-icon-square.png'];
 
 function maintenanceOn(): boolean {
   const value = (process.env.MAINTENANCE_MODE ?? 'true').toLowerCase();
   return !['false', '0', 'off', 'no'].includes(value);
-}
-
-function signingSecret(): string {
-  if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
-  if (process.env.NODE_ENV !== 'production') return 'tk-local-development-signing-secret';
-  return `${process.env.SITE_ACCESS_PASSWORD_HASH ?? ''}:${process.env.ADMIN_PASSWORD_HASH ?? ''}:${process.env.SITE_ACCESS_PASSWORD ?? ''}:${process.env.ADMIN_PASSWORD ?? ''}:tk`;
 }
 
 function fromBase64Url(value: string): Uint8Array {
@@ -19,20 +14,26 @@ function fromBase64Url(value: string): Uint8Array {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
-async function hasSiteAccess(request: NextRequest): Promise<boolean> {
-  const token = request.cookies.get('tk_access')?.value ?? request.cookies.get('tk_admin')?.value;
-  if (!token) return false;
+async function validSiteToken(token: string | undefined, role: 'access' | 'admin', secret: string): Promise<boolean> {
+  if (!token || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) return false;
   const [encoded, signature] = token.split('.');
-  if (!encoded || !signature) return false;
   try {
-    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(signingSecret()), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
     const ok = await crypto.subtle.verify('HMAC', key, fromBase64Url(signature) as unknown as BufferSource, new TextEncoder().encode(encoded));
     if (!ok) return false;
-    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(encoded))) as { role?: string; exp?: number };
-    return (payload.role === 'access' || payload.role === 'admin') && (payload.exp ?? 0) > Math.floor(Date.now() / 1000);
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(encoded))) as { role?: string; exp?: number } | null;
+    return payload?.role === role && Number.isSafeInteger(payload.exp) && (payload.exp ?? 0) > Math.floor(Date.now() / 1000);
   } catch {
     return false;
   }
+}
+
+async function hasSiteAccess(request: NextRequest): Promise<boolean> {
+  const secret = sessionSigningSecret();
+  if (!secret) return false;
+  // A stale preview cookie must not hide a valid owner session.
+  if (await validSiteToken(request.cookies.get('tk_access')?.value, 'access', secret)) return true;
+  return validSiteToken(request.cookies.get('tk_admin')?.value, 'admin', secret);
 }
 
 export async function middleware(request: NextRequest) {

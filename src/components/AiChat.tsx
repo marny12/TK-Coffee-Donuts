@@ -1,6 +1,7 @@
 'use client';
 
 import { money } from '@/lib/pricing';
+import { canOrderItem, canOrderModifier } from '@/lib/menu-availability';
 import type { BootstrapState, OrderLine } from '@/lib/types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
@@ -41,7 +42,9 @@ export default function AiChat({ data, onAddLines, onAddItem, onOpenMenu }: Prop
   }, [data.myOrders]);
 
   const firstName = data.session.customer?.name.split(' ')[0];
-  const welcome = firstName && usual
+  const welcome = !data.ordering.enabled
+    ? 'Welcome to TK! Explore our menu, or call (321) 972-1239 to place an order with the shop.'
+    : firstName && usual
     ? `Welcome back, ${firstName} — I've got you. Your usual ${usual.name} is one tap away, and I'll have it ready for you.`
     : GUEST_LINES[Math.floor(Math.random() * GUEST_LINES.length)];
   const welcomeRef = useRef(welcome);
@@ -102,6 +105,7 @@ export default function AiChat({ data, onAddLines, onAddItem, onOpenMenu }: Prop
       return 'Find us at 1155 W State Rd 434 #103, Longwood, FL 32750. Call the shop at (321) 972-1239 — we’ll take good care of you.';
     }
     if (text.includes('order') || text.includes('checkout') || text.includes('pay')) {
+      if (!data.ordering.enabled) return 'Online ordering is currently unavailable. You can browse Menu & Order, then call (321) 972-1239 to place your order with the shop.';
       return 'Easy: tap Menu & Order, pick a category, set quantities — drinks can be customized with size, sugar, ice, flavors and add-ons — then review and check out as guest or with your account. You pay at the counter when you pick up.';
     }
     if (text.includes('popular') || text.includes('favorite') || text.includes('best') || text.includes('recommend')) {
@@ -115,6 +119,7 @@ export default function AiChat({ data, onAddLines, onAddItem, onOpenMenu }: Prop
     }
     const item = findItem(raw);
     if (item && (text.includes('price') || text.includes('cost') || text.includes('much') || text.includes('$'))) {
+      if (item.pendingConfirmation) return `Please call (321) 972-1239 for the current ${item.name} price and availability.`;
       return `${item.name} is ${item.priceLabel ?? money(item.priceCents)}. Want me to point you to it in Menu & Order?`;
     }
     if (text.includes('matcha')) return 'Our Iced Matcha Latte is the house favorite at $5.19, and the refreshment teas are $5.89 — Strawberry, Mango, Lychee, Passionfruit, Peach, Rose. Silky, cold, and made to order.';
@@ -125,11 +130,23 @@ export default function AiChat({ data, onAddLines, onAddItem, onOpenMenu }: Prop
   }
 
   function addUsual(): string {
+    if (!data.ordering.enabled) return 'Online ordering is currently unavailable. Please call (321) 972-1239 for your usual, or browse the menu here.';
     const latest = data.myOrders[0];
     if (latest) {
+      const available = latest.lines.every((line) => {
+        const item = data.items.find((candidate) => candidate.id === line.itemId);
+        const selected = [line.selections.sizeId, line.selections.sugarId, line.selections.iceId,
+          ...Object.keys(line.selections.flavors), ...Object.keys(line.selections.addons)].filter(Boolean);
+        return item && canOrderItem(item, line.variant) && selected.every((id) => data.modifiers.some((option) => option.id === id && canOrderModifier(option)));
+      });
+      if (!available) return 'Some choices from your last order are available by phone only. Please call (321) 972-1239, or choose from the current menu.';
       onAddLines(latest.lines.map((line) => ({ itemId: line.itemId, variant: line.variant, quantity: line.quantity, selections: line.selections })));
       return `Done — your usual from last time is in the order: ${latest.lines.map((line) => `${line.quantity} × ${line.name}`).join(', ')}. Tap Menu & Order to review it; I'll have it ready for you.`;
     }
+    if (!['iced-matcha-latte', 'glazed'].every((id) => {
+      const item = data.items.find((candidate) => candidate.id === id);
+      return item && canOrderItem(item);
+    })) return 'Please choose from the current menu, or call (321) 972-1239 for your favorites.';
     onAddItem('iced-matcha-latte');
     onAddItem('glazed');
     return 'No saved usual yet, so I started you with the favorites everybody reorders: an Iced Matcha Latte and a warm Glazed. Make an account at checkout and I’ll remember your usual for next time.';

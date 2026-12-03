@@ -1,10 +1,11 @@
 import { CATEGORIES } from '@/data/seed';
 import { lineKey, selectionLabels, unitPriceCents } from '@/lib/pricing';
-import { PosIntakeError, submitPosOrder, translateOrderLines, type PosIntakeLine } from '@/lib/pos-intake';
+import { isPosOrderingConfigured, PosIntakeError, submitPosOrder, translateOrderLines, type PosIntakeLine } from '@/lib/pos-intake';
+import { OrderValidationError, parseOrderRequest, type ValidatedOrderRequest } from '@/lib/order-validation';
 import { getSessions } from '@/lib/server-session';
 import { createSquarePayment, SquarePaymentError, squareConfig } from '@/lib/square';
 import { getState, updateState } from '@/lib/store';
-import type { CartSelection, Order, OrderLine } from '@/lib/types';
+import type { Order, OrderLine } from '@/lib/types';
 import { NextResponse } from 'next/server';
 
 export const runtime = 'nodejs';
@@ -22,38 +23,25 @@ export const runtime = 'nodejs';
  * copy (customer history + admin list) — the POS is the working book.
  */
 
-interface IncomingLine {
-  itemId: string;
-  variant?: 'single' | 'dozen';
-  quantity: number;
-  selections?: Partial<CartSelection>;
-}
-
-interface OrderRequest {
-  customerType: 'guest' | 'account';
-  name?: string;
-  phone?: string;
-  note?: string;
-  payMethod?: 'pickup' | 'square';
-  sourceId?: string;
-  lines: IncomingLine[];
-}
-
-const clean = (value: string | undefined, max = 120): string => (value ?? '').trim().slice(0, max);
-const emptySelections = (): CartSelection => ({ flavors: {}, addons: {} });
 const SHOP_PHONE = '(321) 972-1239';
 
 export async function POST(request: Request) {
-  const body = (await request.json().catch(() => ({}))) as OrderRequest;
-  if (!Array.isArray(body.lines) || body.lines.length === 0) {
-    return NextResponse.json({ error: 'Your order is empty.' }, { status: 400 });
+  if (!isPosOrderingConfigured()) {
+    return NextResponse.json({ error: `Online ordering is currently unavailable. Please call ${SHOP_PHONE} to order.`, needsOrderCheck: false }, { status: 503 });
   }
-  const sessions = await getSessions();
-  const state = await getState();
+  const raw: unknown = await request.json().catch(() => null);
+  const [sessions, state] = await Promise.all([getSessions(), getState()]);
+  let body: ValidatedOrderRequest;
+  try {
+    body = parseOrderRequest(raw, state);
+  } catch (error) {
+    if (error instanceof OrderValidationError) return NextResponse.json({ error: error.message }, { status: 400 });
+    throw error;
+  }
 
   let customerId: string | undefined;
-  let customerName = clean(body.name, 80);
-  let customerPhone = clean(body.phone, 40);
+  let customerName = body.name ?? '';
+  let customerPhone = body.phone ?? '';
   let customerEmail: string | undefined;
   if (body.customerType === 'account') {
     const customer = sessions.customer?.id ? state.customers.find((candidate) => candidate.id === sessions.customer?.id) : undefined;
@@ -67,17 +55,10 @@ export async function POST(request: Request) {
   }
 
   const lines: OrderLine[] = [];
-  for (const incoming of body.lines.slice(0, 50)) {
+  for (const incoming of body.lines) {
     const item = state.items.find((candidate) => candidate.id === incoming.itemId);
     if (!item) return NextResponse.json({ error: 'One item is no longer on the menu.' }, { status: 400 });
-    const quantity = Math.max(1, Math.min(99, Math.floor(incoming.quantity) || 1));
-    const selections: CartSelection = {
-      ...emptySelections(),
-      ...(incoming.selections ?? {}),
-      flavors: incoming.selections?.flavors ?? {},
-      addons: incoming.selections?.addons ?? {},
-    };
-    const variant = incoming.variant === 'dozen' && item.dozenPriceCents ? 'dozen' : 'single';
+    const { quantity, selections, variant } = incoming;
     const category = CATEGORIES.find((candidate) => candidate.id === item.categoryId);
     lines.push({
       key: lineKey(item.id, variant, selections),
@@ -101,7 +82,7 @@ export async function POST(request: Request) {
     if (error instanceof PosIntakeError) return NextResponse.json({ error: error.message }, { status: 400 });
     throw error;
   }
-  const pickupNote = clean(body.note, 200) || undefined;
+  const pickupNote = body.note;
   const baseIntake = { customerName, phone: customerPhone, pickupNote, lines: intakeLines };
 
   let created: Awaited<ReturnType<typeof submitPosOrder>>;
@@ -109,11 +90,11 @@ export async function POST(request: Request) {
     const cfg = squareConfig();
     if (!cfg.active) {
       return NextResponse.json(
-        { error: 'Paying by card online is not turned on yet — please choose pay at the shop, or call us.' },
+        { error: 'Paying by card online is not turned on yet — please choose pay at the shop, or call us.', needsOrderCheck: false },
         { status: 503 },
       );
     }
-    const sourceId = clean(body.sourceId, 200);
+    const sourceId = body.sourceId;
     if (!sourceId) return NextResponse.json({ error: 'Card details are missing — please try again.' }, { status: 400 });
 
     // 1) The POS quotes the exact total from its own book.
@@ -121,7 +102,7 @@ export async function POST(request: Request) {
     try {
       quote = await submitPosOrder({ ...baseIntake, quoteOnly: true });
     } catch (error) {
-      if (error instanceof PosIntakeError) return NextResponse.json({ error: error.message }, { status: 502 });
+      if (error instanceof PosIntakeError) return NextResponse.json({ error: error.message, needsOrderCheck: false }, { status: 502 });
       throw error;
     }
     // 2) Square charges that exact total. No confirmation, no order.
@@ -133,7 +114,7 @@ export async function POST(request: Request) {
         note: `TK Coffee & Donuts online order — ${customerName} · ${customerPhone}`,
       });
     } catch (error) {
-      if (error instanceof SquarePaymentError) return NextResponse.json({ error: error.message }, { status: 402 });
+      if (error instanceof SquarePaymentError) return NextResponse.json({ error: error.message, needsOrderCheck: error.outcomeUnknown }, { status: error.outcomeUnknown ? 502 : 402 });
       throw error;
     }
     // 3) Only now does the order reach the POS, marked paid.
@@ -147,7 +128,8 @@ export async function POST(request: Request) {
       console.error('Square payment confirmed but POS intake failed', payment.paymentId, error);
       return NextResponse.json(
         {
-          error: `Your card was charged, but the order did not reach the shop. Please call ${SHOP_PHONE} and give payment number ${payment.paymentId} — we will make it right.`,
+          error: `Your card payment was confirmed, but we could not confirm the order with the shop. Please call ${SHOP_PHONE} and give payment number ${payment.paymentId} before ordering again.`,
+          needsOrderCheck: true,
         },
         { status: 500 },
       );
@@ -156,33 +138,36 @@ export async function POST(request: Request) {
     try {
       created = await submitPosOrder(baseIntake);
     } catch (error) {
-      if (error instanceof PosIntakeError) return NextResponse.json({ error: error.message }, { status: 502 });
+      if (error instanceof PosIntakeError) return NextResponse.json({ error: error.message, needsOrderCheck: error.outcomeUnknown }, { status: 502 });
       throw error;
     }
   }
 
   // Receipt copy for customer history + the site admin list. The POS
   // order number and POS total are the real ones.
-  const order = await updateState((draft) => {
-    const createdOrder: Order = {
-      id: `pos_${created.orderId}`,
-      number: created.orderNumber,
-      createdAt: new Date().toISOString(),
-      customerType: body.customerType,
-      customerId,
-      customerName,
-      customerPhone,
-      customerEmail,
-      lines,
-      totalCents: created.totalC,
-      status: 'New',
-      posOrderId: created.orderId,
-      posPaymentRef: created.paymentRef || undefined,
-      paidOnline: created.paid,
-    };
-    draft.orders.unshift(createdOrder);
-    return createdOrder;
-  });
+  const order: Order = {
+    id: `pos_${created.orderId}`,
+    number: created.orderNumber,
+    createdAt: new Date().toISOString(),
+    customerType: body.customerType,
+    customerId,
+    customerName,
+    customerPhone,
+    customerEmail,
+    lines,
+    totalCents: created.totalC,
+    status: 'New',
+    posOrderId: created.orderId,
+    posPaymentRef: created.paymentRef || undefined,
+    paidOnline: created.paid,
+  };
+  let receiptSaved = true;
+  try {
+    await updateState((draft) => { draft.orders.unshift(order); });
+  } catch {
+    receiptSaved = false;
+    console.error('POS order accepted but website receipt could not be saved', created.orderId);
+  }
 
-  return NextResponse.json({ ok: true, order });
+  return NextResponse.json({ ok: true, order, receiptSaved });
 }

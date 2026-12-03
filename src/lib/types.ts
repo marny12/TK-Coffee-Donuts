@@ -133,6 +133,8 @@ export interface BootstrapState {
   media: MediaState;
   session: PublicSession;
   myOrders: Order[];
+  /** Configuration availability, not a live POS connectivity guarantee. */
+  ordering: { enabled: boolean };
   /** Card pay (Square) is exposed only when fully configured server-side. */
   payments: {
     squarePayEnabled: boolean;

@@ -68,7 +68,14 @@ function squareApiBase(): string {
     : 'https://connect.squareupsandbox.com';
 }
 
-export class SquarePaymentError extends Error {}
+export class SquarePaymentError extends Error {
+  readonly outcomeUnknown: boolean;
+  constructor(message: string, outcomeUnknown = false) {
+    super(message);
+    this.name = 'SquarePaymentError';
+    this.outcomeUnknown = outcomeUnknown;
+  }
+}
 
 /**
  * Charge a Web Payments SDK source id for an exact amount (cents).
@@ -105,13 +112,17 @@ export async function createSquarePayment(input: {
       signal: AbortSignal.timeout(15000),
     });
   } catch {
-    throw new SquarePaymentError('The card service could not be reached — please try again or pay at the shop.');
+    throw new SquarePaymentError('We could not confirm the card payment. Please call the shop before paying again.', true);
   }
-  const data = (await response.json().catch(() => ({}))) as {
+  const raw: unknown = await response.json().catch(() => null);
+  const data = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as {
     payment?: { id?: string; status?: string };
     errors?: { detail?: string; code?: string }[];
   };
   const payment = data.payment;
+  if (response.status >= 500 || (response.ok && (typeof payment?.id !== 'string' || !payment.id || !['COMPLETED', 'APPROVED', 'FAILED', 'CANCELED'].includes(payment.status ?? '')))) {
+    throw new SquarePaymentError('We could not confirm the card payment. Please call the shop before paying again.', true);
+  }
   if (!response.ok || !payment?.id || !['COMPLETED', 'APPROVED'].includes(payment.status ?? '')) {
     const detail = data.errors?.[0]?.detail;
     throw new SquarePaymentError(detail ? `The card did not go through: ${detail}` : 'The card did not go through — please try another card or pay at the shop.');
