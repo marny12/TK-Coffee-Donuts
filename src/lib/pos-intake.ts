@@ -13,9 +13,17 @@
  * Online. The POS total in the response is the final word.
  */
 import { POS_DOZEN_BY_SITE_ID, POS_ITEM_BY_SITE_ID, POS_MOD_BY_SITE_ID } from '@/lib/pos-menu-map';
+import { canOrderModifier } from '@/lib/menu-availability';
 import type { ModifierOption, OrderLine } from '@/lib/types';
 
-export class PosIntakeError extends Error {}
+export class PosIntakeError extends Error {
+  readonly outcomeUnknown: boolean;
+  constructor(message: string, outcomeUnknown = false) {
+    super(message);
+    this.name = 'PosIntakeError';
+    this.outcomeUnknown = outcomeUnknown;
+  }
+}
 
 export interface PosIntakeLine {
   itemName: string;
@@ -50,8 +58,12 @@ function posApiUrl(): string {
   return process.env.TK_POS_API_URL || 'https://tk-pos-three.vercel.app/api';
 }
 
+export function isPosOrderingConfigured(): boolean {
+  return Boolean(process.env.TK_INTAKE_KEY?.trim());
+}
+
 function intakeKey(): string {
-  const key = process.env.TK_INTAKE_KEY || '';
+  const key = process.env.TK_INTAKE_KEY?.trim() || '';
   if (!key) {
     throw new PosIntakeError('Online ordering is not turned on yet — please call the shop to order.');
   }
@@ -93,6 +105,10 @@ export function translateOrderLine(line: OrderLine, modifiers: ModifierOption[])
   // Size / sugar / ice are prep instructions for the kitchen ticket.
   const notes: string[] = [];
   const size = optionName(modifiers, line.selections.sizeId);
+  const sizeOption = modifiers.find((option) => option.id === line.selections.sizeId);
+  if (sizeOption && !canOrderModifier(sizeOption)) {
+    throw new PosIntakeError(`${sizeOption.name} is available by phone — please call the shop to order this size.`);
+  }
   if (size) notes.push(size);
   const sugar = optionName(modifiers, line.selections.sugarId);
   if (sugar) notes.push(`Sugar ${sugar}`);
@@ -119,11 +135,25 @@ export async function submitPosOrder(req: PosSubmitRequest): Promise<PosSubmitRe
       signal: AbortSignal.timeout(12000),
     });
   } catch {
-    throw new PosIntakeError('The shop could not be reached — please call us to order.');
+    throw new PosIntakeError('We could not confirm the order with the shop. Please call before placing it again.', !req.quoteOnly);
   }
-  const data = (await response.json().catch(() => ({}))) as Partial<PosSubmitResult> & { ok?: boolean; error?: string };
-  if (!response.ok || !data.ok) {
-    throw new PosIntakeError(data.error || 'The shop could not take that order — please call us to order.');
+  const raw: unknown = await response.json().catch(() => null);
+  const data = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Partial<PosSubmitResult> & { ok?: boolean; error?: string };
+  if (!response.ok || data.ok !== true) {
+    // TK POS returns handled validation errors as HTTP 200 + ok:false.
+    // That explicit rejection is safe to correct; malformed success bodies
+    // and service/transport failures still have an unknown order outcome.
+    const rejected = response.ok && data.ok === false && typeof data.error === 'string' && data.error.trim().length > 0;
+    const uncertain = !req.quoteOnly && (response.status >= 500 || (response.ok && !rejected));
+    throw new PosIntakeError(typeof data.error === 'string' ? data.error : 'The shop could not confirm that order — please call us.', uncertain);
+  }
+  const amountsValid = [data.subtotalC, data.taxC, data.totalC].every((amount) => typeof amount === 'number' && Number.isSafeInteger(amount) && amount >= 0)
+    && data.totalC === (data.subtotalC ?? 0) + (data.taxC ?? 0);
+  const orderValid = req.quoteOnly || (typeof data.orderId === 'string' && data.orderId.length > 0 && Number.isSafeInteger(data.orderNumber) && Number(data.orderNumber) > 0);
+  const paymentValid = req.quoteOnly || (typeof data.paid === 'boolean' && data.paid === Boolean(req.paid)
+    && (!req.paid || data.paymentRef === req.paid.ref));
+  if (!amountsValid || !orderValid || !paymentValid) {
+    throw new PosIntakeError('The shop sent an incomplete confirmation. Please call before placing this order again.', !req.quoteOnly);
   }
   return {
     orderId: String(data.orderId ?? ''),

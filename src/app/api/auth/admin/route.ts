@@ -1,11 +1,17 @@
-import { ADMIN_COOKIE, checkConfiguredPassword, cookieOptions, createToken } from '@/lib/auth';
+import { ADMIN_COOKIE, checkConfiguredPassword, cookieOptions, createToken, sessionSigningConfigured } from '@/lib/auth';
 import { NextResponse } from 'next/server';
 
 export const runtime = 'nodejs';
 
 export async function POST(request: Request) {
-  const { password } = (await request.json().catch(() => ({}))) as { password?: string };
-  const check = checkConfiguredPassword('admin', password ?? '');
+  if (!sessionSigningConfigured()) {
+    return NextResponse.json({ error: 'Owner sign-in is temporarily unavailable. Please contact the shop.' }, { status: 503 });
+  }
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body.password !== 'string' || body.password.length > 1024) {
+    return NextResponse.json({ error: 'Enter a valid password.' }, { status: 400 });
+  }
+  const check = checkConfiguredPassword('admin', body.password);
   if (!check.ok) {
     return NextResponse.json(
       { error: check.mode === 'locked' ? 'Owner sign-in is not configured yet.' : 'That password did not match.' },

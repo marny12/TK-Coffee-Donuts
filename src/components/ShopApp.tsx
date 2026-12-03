@@ -6,6 +6,8 @@ import { BalloonStripe, EspressoSketch } from '@/components/Art';
 import OrderPanel, { makeLine, type PanelView } from '@/components/OrderPanel';
 import { CATEGORIES } from '@/data/seed';
 import { defaultSelections, money } from '@/lib/pricing';
+import { canOrderItem } from '@/lib/menu-availability';
+import { shopStatus, type ShopStatus } from '@/lib/shop-hours';
 import type { BootstrapState, CategoryId, Order, OrderLine } from '@/lib/types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
@@ -42,7 +44,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
   const [adminError, setAdminError] = useState('');
   const [adminWorkspaceOpen, setAdminWorkspaceOpen] = useState(false);
   const [applicationSent, setApplicationSent] = useState(false);
-  const [openLabel, setOpenLabel] = useState('Open today · 7:00 AM – 2:30 PM');
+  const [hoursStatus, setHoursStatus] = useState<ShopStatus>({ open: false, label: '7 AM – 2:30 PM · closed Tuesdays' });
   const toastTimer = useRef<number | undefined>(undefined);
   const pointerStart = useRef<{ x: number; y: number; target: EventTarget | null } | null>(null);
 
@@ -59,12 +61,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
 
   useEffect(() => {
     const update = () => {
-      const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date());
-      const weekday = parts.find((part) => part.type === 'weekday')?.value;
-      const minutes = Number(parts.find((part) => part.type === 'hour')?.value ?? 0) * 60 + Number(parts.find((part) => part.type === 'minute')?.value ?? 0);
-      if (weekday === 'Tue') setOpenLabel('Closed today · Tuesdays are our day off');
-      else if (minutes >= 420 && minutes < 870) setOpenLabel('Open now · til 2:30 PM');
-      else setOpenLabel('Open today · 7:00 AM – 2:30 PM');
+      setHoursStatus(shopStatus());
     };
     update();
     const timer = window.setInterval(update, 60000);
@@ -111,16 +108,19 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
 
   const addItemById = useCallback((itemId: string) => {
     const item = data.items.find((candidate) => candidate.id === itemId);
-    if (!item) return;
+    if (!item || !data.ordering.enabled || !canOrderItem(item)) {
+      notify('Please call (321) 972-1239 to order.');
+      return;
+    }
     const line = makeLine(item, data, 'single', 1, defaultSelections(item, data.modifiers));
     setCart((current) => upsertMany(current, [line]));
-  }, [data]);
+  }, [data, notify]);
 
   const addSavedLines = useCallback((lines: Array<Pick<OrderLine, 'itemId' | 'variant' | 'quantity' | 'selections'>>) => {
     const additions: OrderLine[] = [];
     for (const raw of lines) {
       const item = data.items.find((candidate) => candidate.id === raw.itemId);
-      if (item) additions.push(makeLine(item, data, raw.variant, raw.quantity, raw.selections));
+      if (item && data.ordering.enabled && canOrderItem(item, raw.variant)) additions.push(makeLine(item, data, raw.variant, raw.quantity, raw.selections));
     }
     setCart((current) => upsertMany(current, additions));
   }, [data]);
@@ -189,7 +189,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
           <span>TK Coffee<em>&amp; Donuts</em></span>
         </a>
         <div className="header-actions">
-          <span className="open-pill"><i />{openLabel}</span>
+          <span className={`open-pill${hoursStatus.open ? '' : ' is-closed'}`}><i />{hoursStatus.label}</span>
           <button className="menu-order-button" data-menu-toggle onClick={() => openMenu(category)}>☰ Menu &amp; Order</button>
         </div>
       </header>
@@ -244,7 +244,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
                 </div>
                 <p>{item.description}</p>
                 <div className="favorite-card-foot">
-                  <strong>{item.priceLabel ?? money(item.priceCents)}</strong>
+                  <strong>{item.pendingConfirmation ? 'Call for price' : item.priceLabel ?? money(item.priceCents)}</strong>
                   <button onClick={() => openMenu(item.categoryId)}>Order in the menu</button>
                 </div>
               </article>
@@ -302,7 +302,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
             <h2>The Dubai Donut</h2>
             <p>Our signature spotlight from the fancy case — the one visitors ask for by name.</p>
             <div className="dubai-foot">
-              <strong>{dubai ? (dubai.priceLabel ?? money(dubai.priceCents)) : ''}</strong>
+              <strong>{dubai ? (dubai.pendingConfirmation ? 'Call for price' : dubai.priceLabel ?? money(dubai.priceCents)) : ''}</strong>
               <button className="cherry-button" onClick={() => openMenu('fancy')}>Find it in Fancy &amp; Dossants</button>
             </div>
           </div>
@@ -341,7 +341,7 @@ export default function ShopApp({ initial }: { initial: BootstrapState }) {
                 {HOURS.map(([day, time]) => (
                   <p key={day} className={time === 'CLOSED' ? 'closed-row' : ''}><span>{day}</span><strong>{time === 'CLOSED' ? 'Closed Tuesdays' : time}</strong></p>
                 ))}
-                <p className="hours-note">{openLabel}</p>
+                <p className="hours-note">{hoursStatus.label}</p>
               </div>
             </div>
           </div>

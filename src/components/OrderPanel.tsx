@@ -2,6 +2,7 @@
 
 import { BalloonStripe, DoughSketch } from '@/components/Art';
 import { CATEGORIES } from '@/data/seed';
+import { canOrderItem, canOrderModifier } from '@/lib/menu-availability';
 import { defaultSelections, lineKey, money, optionsFor, selectionLabels, unitPriceCents } from '@/lib/pricing';
 import type { BootstrapState, CartSelection, CategoryId, MenuItem, Order, OrderLine } from '@/lib/types';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -19,7 +20,7 @@ interface Props {
   onViewChange: (view: PanelView) => void;
   onCategoryChange: (category: CategoryId) => void;
   onConfirmation: (order: Order | null) => void;
-  onCartChange: (lines: OrderLine[]) => void;
+  onCartChange: React.Dispatch<React.SetStateAction<OrderLine[]>>;
   onRefresh: () => Promise<void>;
   onNotify: (message: string) => void;
   onAdminTools: () => void;
@@ -30,6 +31,27 @@ interface Draft {
   variant: 'single' | 'dozen';
   quantity: number;
   selections: CartSelection;
+}
+
+interface SquareCard {
+  attach: (selector: string) => Promise<void>;
+  tokenize: () => Promise<{ status: string; token?: string }>;
+  destroy: () => Promise<void>;
+}
+
+const sdkLoads = new Map<string, Promise<void>>();
+function loadSquareSdk(url: string): Promise<void> {
+  const existing = sdkLoads.get(url);
+  if (existing) return existing;
+  const loading = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = url;
+    script.onload = () => resolve();
+    script.onerror = () => { script.remove(); sdkLoads.delete(url); reject(new Error('sdk')); };
+    document.head.appendChild(script);
+  });
+  sdkLoads.set(url, loading);
+  return loading;
 }
 
 const upsert = (cart: OrderLine[], line: OrderLine): OrderLine[] => {
@@ -61,8 +83,8 @@ export default function OrderPanel(props: Props) {
   const [payMethod, setPayMethod] = useState<'pickup' | 'square'>('pickup');
   const [note, setNote] = useState('');
   const [squareReady, setSquareReady] = useState(false);
-  const squarePaymentsRef = useRef<unknown>(null);
-  const squareCardRef = useRef<{ tokenize: () => Promise<{ status: string; token?: string }> } | null>(null);
+  const squareCardRef = useRef<SquareCard | null>(null);
+  const submittingRef = useRef(false);
   const [guestName, setGuestName] = useState('');
   const [guestPhone, setGuestPhone] = useState('');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -72,13 +94,17 @@ export default function OrderPanel(props: Props) {
   const [authPassword, setAuthPassword] = useState('');
   const [placing, setPlacing] = useState(false);
   const [error, setError] = useState('');
+  const [needsOrderCheck, setNeedsOrderCheck] = useState(false);
 
   const total = cart.reduce((sum, line) => sum + line.unitPriceCents * line.quantity, 0);
   const count = cart.reduce((sum, line) => sum + line.quantity, 0);
   const selectedItems = useMemo(() => data.items.filter((item) => item.categoryId === props.category), [data.items, props.category]);
-  const selectedCategory = CATEGORIES.find((category) => category.id === props.category)!;
+  const orderingEnabled = data.ordering.enabled;
+  const cardFormVisible = props.open && props.view === 'review' && cart.length > 0
+    && orderingEnabled && payMethod === 'square' && data.payments.squarePayEnabled;
 
   function changeLineQty(key: string, delta: number) {
+    if (placing) return;
     props.onCartChange(cart.flatMap((line) => {
       if (line.key !== key) return [line];
       const quantity = line.quantity + delta;
@@ -93,6 +119,8 @@ export default function OrderPanel(props: Props) {
   }
 
   function addSimple(item: MenuItem, delta: number) {
+    if (placing) return;
+    if (delta > 0 && (!orderingEnabled || !canOrderItem(item))) return;
     const selections = defaultSelections(item, data.modifiers);
     const line = makeLine(item, data, 'single', delta, selections);
     if (delta > 0) props.onCartChange(upsert(cart, line));
@@ -100,11 +128,19 @@ export default function OrderPanel(props: Props) {
   }
 
   function openCustomize(item: MenuItem) {
+    if (placing) return;
     setDraft({ item, variant: 'single', quantity: 1, selections: defaultSelections(item, data.modifiers) });
   }
 
   function saveDraft() {
-    if (!draft) return;
+    if (!draft || placing) return;
+    if (!orderingEnabled || !canOrderItem(draft.item, draft.variant)) return;
+    const selectedIds = [draft.selections.sizeId, draft.selections.sugarId, draft.selections.iceId,
+      ...Object.keys(draft.selections.flavors), ...Object.keys(draft.selections.addons)].filter(Boolean);
+    if (selectedIds.some((id) => !data.modifiers.some((option) => option.id === id && canOrderModifier(option)))) {
+      props.onNotify('One of these choices is available by phone. Please call (321) 972-1239.');
+      return;
+    }
     props.onCartChange(upsert(cart, makeLine(draft.item, data, draft.variant, draft.quantity, draft.selections)));
     setDraft(null);
     props.onNotify(`${draft.item.name} added to your order.`);
@@ -134,92 +170,137 @@ export default function OrderPanel(props: Props) {
   // (data.payments). The application id + location id are public ids;
   // the access token never reaches the browser.
   useEffect(() => {
-    if (payMethod !== 'square' || !data.payments?.squarePayEnabled || squareCardRef.current) return;
+    if (!cardFormVisible) return;
     let cancelled = false;
+    let card: SquareCard | null = null;
+    let destroyed = false;
+    const dispose = () => {
+      if (card && !destroyed) {
+        destroyed = true;
+        void card.destroy().catch(() => undefined);
+      }
+    };
+    setSquareReady(false);
     (async () => {
       try {
-        const win = window as unknown as { Square?: { payments: (appId: string, locationId: string) => Promise<{ card: () => Promise<{ attach: (selector: string) => Promise<void> }> }> } };
-        if (!win.Square) {
-          await new Promise<void>((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = data.payments!.squareSdkUrl!;
-            script.onload = () => resolve();
-            script.onerror = () => reject(new Error('sdk'));
-            document.head.appendChild(script);
-          });
-        }
+        const win = window as unknown as { Square?: { payments: (appId: string, locationId: string) => Promise<{ card: () => Promise<SquareCard> }> } };
+        if (!win.Square) await loadSquareSdk(data.payments.squareSdkUrl!);
         if (cancelled || !win.Square) return;
-        const payments = await win.Square.payments(data.payments!.squareApplicationId!, data.payments!.squareLocationId!);
-        const card = await payments.card();
+        const payments = await win.Square.payments(data.payments.squareApplicationId!, data.payments.squareLocationId!);
         if (cancelled) return;
+        card = await payments.card();
+        if (cancelled) { dispose(); return; }
         await card.attach('#tk-square-card');
-        squarePaymentsRef.current = payments;
-        squareCardRef.current = card as unknown as { tokenize: () => Promise<{ status: string; token?: string }> };
+        if (cancelled) { dispose(); return; }
+        squareCardRef.current = card;
         setSquareReady(true);
       } catch {
+        dispose();
         if (!cancelled) setError('The card box could not load — please pay at the shop instead.');
       }
     })();
-    return () => { cancelled = true; };
-  }, [payMethod, data.payments]);
+    return () => {
+      cancelled = true;
+      if (squareCardRef.current === card) squareCardRef.current = null;
+      setSquareReady(false);
+      dispose();
+    };
+  }, [cardFormVisible, data.payments.squareSdkUrl, data.payments.squareApplicationId, data.payments.squareLocationId]);
 
   async function placeOrder() {
-    setError('');
-    setPlacing(true);
-    let sourceId: string | undefined;
-    if (payMethod === 'square') {
-      if (!squareCardRef.current) {
-        setError('The card box is still loading — give it a second and try again.');
-        setPlacing(false);
-        return;
-      }
-      try {
-        const result = await squareCardRef.current.tokenize();
-        if (result.status !== 'OK' || !result.token) throw new Error('tokenize');
-        sourceId = result.token;
-      } catch {
-        setError('The card did not check out — please re-enter it, or choose pay at the shop.');
-        setPlacing(false);
-        return;
-      }
-    }
-    const response = await fetch('/api/orders', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        customerType: checkoutPath,
-        name: guestName,
-        phone: guestPhone,
-        note,
-        payMethod,
-        sourceId,
-        lines: cart.map((line) => ({ itemId: line.itemId, variant: line.variant, quantity: line.quantity, selections: line.selections })),
-      }),
-    });
-    const result = (await response.json().catch(() => ({}))) as { order?: Order; error?: string };
-    setPlacing(false);
-    if (!response.ok || !result.order) {
-      setError(result.error ?? 'The order could not be placed.');
+    if (submittingRef.current || needsOrderCheck || !orderingEnabled || !cart.length) return;
+    if (checkoutPath === 'guest' && (!guestName.trim() || !guestPhone.trim())) {
+      setError('Please enter your name and phone for pickup.');
       return;
     }
-    props.onCartChange([]);
-    props.onConfirmation(result.order);
-    props.onViewChange('confirmation');
-    await props.onRefresh();
+    if (checkoutPath === 'account' && !data.session.customer) {
+      setError('Please sign in first, or continue as a guest.');
+      return;
+    }
+    setError('');
+    submittingRef.current = true;
+    setPlacing(true);
+    const submittedCart = cart;
+    let requestSent = false;
+    try {
+      let sourceId: string | undefined;
+      if (payMethod === 'square') {
+        if (!data.payments.squarePayEnabled || !squareReady || !squareCardRef.current) {
+          setError('The card box is not ready. Please wait or choose pay at the shop.');
+          return;
+        }
+        try {
+          const result = await squareCardRef.current.tokenize();
+          if (result.status !== 'OK' || !result.token) throw new Error('tokenize');
+          sourceId = result.token;
+        } catch {
+          setError('The card did not check out — please re-enter it, or choose pay at the shop.');
+          return;
+        }
+      }
+      requestSent = true;
+      const response = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(45000),
+        body: JSON.stringify({
+          customerType: checkoutPath, name: checkoutPath === 'guest' ? guestName : undefined,
+          phone: checkoutPath === 'guest' ? guestPhone : undefined, note, payMethod, sourceId,
+          lines: submittedCart.map((line) => ({ itemId: line.itemId, variant: line.variant, quantity: line.quantity, selections: line.selections })),
+        }),
+      });
+      const result = (await response.json().catch(() => ({}))) as { order?: Order; error?: string; needsOrderCheck?: boolean; receiptSaved?: boolean };
+      if (!response.ok || !result.order) {
+        const uncertain = result.needsOrderCheck ?? (response.status >= 500 || (response.ok && !result.order));
+        setNeedsOrderCheck(uncertain);
+        setError(result.error ?? (uncertain
+          ? 'We could not confirm your order. Please call (321) 972-1239 before placing it again.'
+          : 'The order could not be placed. Please check your details.'));
+        return;
+      }
+      props.onCartChange((current) => current.flatMap((line) => {
+        const sent = submittedCart.find((candidate) => candidate.key === line.key);
+        if (!sent) return [line];
+        const remaining = line.quantity - sent.quantity;
+        return remaining > 0 ? [{ ...line, quantity: remaining }] : [];
+      }));
+      props.onConfirmation(result.order);
+      props.onViewChange('confirmation');
+      if (result.receiptSaved === false) props.onNotify('Your order is confirmed. Account history is temporarily unavailable.');
+      // The order is already accepted. A history refresh must not turn a
+      // successful order into a checkout error or invite a second submission.
+      try { await props.onRefresh(); } catch { /* Keep the confirmation visible. */ }
+    } catch {
+      setNeedsOrderCheck(requestSent);
+      setError(requestSent
+        ? 'The connection ended before we could confirm your order. Please call (321) 972-1239 before placing it again.'
+        : 'We could not prepare your order. Please try again.');
+    } finally {
+      submittingRef.current = false;
+      setPlacing(false);
+    }
   }
 
   if (!props.open) return null;
 
   return (
     <div className="panel-backdrop">
-      <aside className="order-panel" data-floating-layer aria-label="Menu and order panel">
+      <aside className="order-panel" data-floating-layer aria-label="Menu and order panel" aria-busy={placing}>
         <header className="panel-header">
           <button className="panel-order-summary" onClick={() => props.onViewChange(props.view === 'review' ? 'categories' : 'review')}>
-            <span>Order & Checkout</span>
+            <span>{orderingEnabled ? 'Order & Checkout' : 'Browse the menu'}</span>
             <strong>{count ? `${count} item${count === 1 ? '' : 's'} · ${money(total)}` : 'your order is empty so far'}</strong>
           </button>
           <button className="icon-button light" onClick={props.onClose} aria-label="Close menu panel">×</button>
         </header>
+
+        {!orderingEnabled && (
+          <div className="ordering-notice" role="status">
+            <strong>Call us to order</strong>
+            <p>Online ordering is currently unavailable. Explore the menu, then call the shop for your order.</p>
+            <a href="tel:+13219721239">Call (321) 972-1239</a>
+          </div>
+        )}
 
         {data.session.admin && (
           <div className="panel-admin-strip">
@@ -246,7 +327,7 @@ export default function OrderPanel(props: Props) {
                 <div key={subgroup} className="subgroup-block">
                   <h4>{subgroup}</h4>
                   {selectedItems.filter((item) => item.subgroup === subgroup).map((item) => (
-                    <ItemRow key={item.id} item={item} qty={simpleQty(item)} onAdd={() => addSimple(item, 1)} onRemove={() => addSimple(item, -1)} onCustomize={() => openCustomize(item)} />
+                    <ItemRow key={item.id} item={item} qty={simpleQty(item)} orderingEnabled={orderingEnabled} onAdd={() => addSimple(item, 1)} onRemove={() => addSimple(item, -1)} onCustomize={() => openCustomize(item)} />
                   ))}
                 </div>
               ))}
@@ -284,9 +365,9 @@ export default function OrderPanel(props: Props) {
                 </div>
               );
             })}
-            {cart.length > 0 && (
+            {cart.length > 0 && orderingEnabled && (
               <>
-                <div className="review-total"><span>{payMethod === 'square' ? 'Total' : 'Total due at pickup'}</span><strong>{money(total)}</strong></div>
+                <div className="review-total"><span>Estimated menu subtotal</span><strong>{money(total)}</strong></div>
                 <p className="signed-in-note">
                   {payMethod === 'square'
                     ? 'Pay now and just give your name at the counter. Your confirmation shows the final total charged.'
@@ -305,7 +386,7 @@ export default function OrderPanel(props: Props) {
                   </div>
                 )}
                 <div className="checkout-form">
-                  <label>Note for the shop (optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Anything we should know?" /></label>
+                  <label>Note for the shop (optional)<input value={note} maxLength={200} onChange={(event) => setNote(event.target.value)} placeholder="Anything we should know?" /></label>
                 </div>
                 <div className="checkout-paths" role="tablist" aria-label="Checkout path">
                   <button className={checkoutPath === 'guest' ? 'active' : ''} onClick={() => setCheckoutPath('guest')}>Continue as guest</button>
@@ -313,8 +394,8 @@ export default function OrderPanel(props: Props) {
                 </div>
                 {checkoutPath === 'guest' && (
                   <div className="checkout-form">
-                    <label>Name for pickup<input value={guestName} onChange={(event) => setGuestName(event.target.value)} autoComplete="name" /></label>
-                    <label>Phone<input value={guestPhone} onChange={(event) => setGuestPhone(event.target.value)} autoComplete="tel" /></label>
+                    <label>Name for pickup<input value={guestName} maxLength={80} onChange={(event) => setGuestName(event.target.value)} autoComplete="name" required /></label>
+                    <label>Phone<input type="tel" value={guestPhone} maxLength={40} onChange={(event) => setGuestPhone(event.target.value)} autoComplete="tel" required /></label>
                   </div>
                 )}
                 {checkoutPath === 'account' && !data.session.customer && (
@@ -336,7 +417,8 @@ export default function OrderPanel(props: Props) {
                   <p className="signed-in-note">Signed in as {data.session.customer.name} · {data.session.customer.phone} · {data.session.customer.email}. This order will be saved to your account for easy reordering.</p>
                 )}
                 {error && <p className="form-error" role="alert">{error}</p>}
-                <button className="primary-button place-order" disabled={placing} onClick={placeOrder}>{placing ? 'Placing…' : payMethod === 'square' ? 'Pay now & place order' : 'Place order — pay at the shop'}</button>
+                {needsOrderCheck && <p className="order-recovery" role="status">Please check with the shop before ordering again. Your selections are still here.</p>}
+                <button className="primary-button place-order" disabled={placing || needsOrderCheck || (checkoutPath === 'account' && !data.session.customer) || (payMethod === 'square' && !squareReady)} onClick={placeOrder}>{placing ? 'Placing…' : needsOrderCheck ? 'Call to check this order' : payMethod === 'square' ? 'Pay now & place order' : 'Place order — pay at the shop'}</button>
                 <a className="call-link" href="tel:+13219721239">Prefer to talk? Call (321) 972-1239</a>
               </>
             )}
@@ -353,7 +435,7 @@ export default function OrderPanel(props: Props) {
               ) : (
                 <p>{money(props.confirmation.totalCents)} — pay at the shop when you pick up. We’ll take care of you, {props.confirmation.customerName.split(' ')[0]}.</p>
               )}
-              <ul>{props.confirmation.lines.map((line) => <li key={line.key}>{line.quantity} × {line.name}{line.selectionLabels.length ? ` — ${line.selectionLabels.join(' · ')}` : ''}</li>)}</ul>
+              <ul>{props.confirmation.lines.map((line) => <li key={line.key}>{line.quantity} × {line.name}{line.variant === 'dozen' ? ' — Dozen' : ''}{line.selectionLabels.length ? ` — ${line.selectionLabels.join(' · ')}` : ''}</li>)}</ul>
               <a className="primary-button" href="tel:+13219721239">Call the shop: (321) 972-1239</a>
               <button className="secondary-button" onClick={() => { props.onConfirmation(null); props.onViewChange('categories'); }}>Start another order</button>
             </div>
@@ -375,7 +457,7 @@ export default function OrderPanel(props: Props) {
                 <span>{draft.quantity}</span>
                 <button onClick={() => setDraft({ ...draft, quantity: Math.min(99, draft.quantity + 1) })}>+</button>
               </div>
-              <button className="primary-button" onClick={saveDraft}>Add {draft.quantity} · {money(unitPriceCents(draft.item, draft.variant, draft.selections, data.modifiers) * draft.quantity)}</button>
+              <button className="primary-button" disabled={!orderingEnabled || !canOrderItem(draft.item, draft.variant)} onClick={saveDraft}>Add {draft.quantity} · {money(unitPriceCents(draft.item, draft.variant, draft.selections, data.modifiers) * draft.quantity)}</button>
             </footer>
           </section>
         </div>
@@ -401,7 +483,8 @@ function CategoryHeader({ category, media }: { category: CategoryId; media: Boot
   return <div className="category-art plain-art"><BalloonStripe /><div><h3>{found.name}</h3><p>{found.tagline}</p></div></div>;
 }
 
-function ItemRow({ item, qty, onAdd, onRemove, onCustomize }: { item: MenuItem; qty: number; onAdd: () => void; onRemove: () => void; onCustomize: () => void }) {
+function ItemRow({ item, qty, orderingEnabled, onAdd, onRemove, onCustomize }: { item: MenuItem; qty: number; orderingEnabled: boolean; onAdd: () => void; onRemove: () => void; onCustomize: () => void }) {
+  const available = canOrderItem(item);
   return (
     <div className="item-row">
       <div className="item-main">
@@ -410,13 +493,14 @@ function ItemRow({ item, qty, onAdd, onRemove, onCustomize }: { item: MenuItem; 
         <div className="item-tags">{item.tags.map((tag) => <em key={tag}>{tag}</em>)}</div>
       </div>
       <div className="item-side">
-        <strong className="item-price">{item.priceLabel ?? money(item.priceCents)}{item.dozenPriceCents ? <small> · Dozen {money(item.dozenPriceCents)}</small> : null}</strong>
+        <strong className="item-price">{item.pendingConfirmation ? 'Call for price' : item.priceLabel ?? money(item.priceCents)}{item.dozenPriceCents ? <small> · Dozen {money(item.dozenPriceCents)}</small> : null}</strong>
         <div className="item-actions">
-          {item.isDrink && <button className="customize-button" onClick={onCustomize}>Customize</button>}
+          {(item.isDrink || item.dozenPriceCents) && available && <button className="customize-button" onClick={onCustomize}>{item.isDrink ? 'Customize' : 'Single or dozen'}</button>}
+          {!available && <a className="item-call" href="tel:+13219721239">Call to order</a>}
           <div className="stepper">
             <button onClick={onRemove} disabled={qty === 0} aria-label={`One less ${item.name}`}>−</button>
             <span>{qty}</span>
-            <button onClick={onAdd} aria-label={`One more ${item.name}`}>+</button>
+            <button onClick={onAdd} disabled={!orderingEnabled || !available} aria-label={`One more ${item.name}`}>+</button>
           </div>
         </div>
       </div>
@@ -441,8 +525,8 @@ function CustomizeBody({ draft, setDraft, data }: { draft: Draft; setDraft: (dra
         <legend>{title}</legend>
         <div className="chip-row">
           {options.map((option) => (
-            <button key={option.id} className={selections[field] === option.id ? 'chip active' : 'chip'} onClick={() => setSingle(field, option.id)}>
-              {option.name}{option.priceCents ? ` +${money(option.priceCents)}` : ''}
+            <button key={option.id} disabled={!canOrderModifier(option)} className={selections[field] === option.id ? 'chip active' : 'chip'} onClick={() => setSingle(field, option.id)}>
+              {option.name}{canOrderModifier(option) ? option.priceCents ? ` +${money(option.priceCents)}` : '' : ' · call to order'}
             </button>
           ))}
         </div>
@@ -459,11 +543,11 @@ function CustomizeBody({ draft, setDraft, data }: { draft: Draft; setDraft: (dra
           const qty = selections[field][option.id] ?? 0;
           return (
             <div className="custom-option" key={option.id}>
-              <span>{option.name}<small>+{money(option.priceCents)} each</small></span>
+              <span>{option.name}<small>{canOrderModifier(option) ? `+${money(option.priceCents)} each` : 'Call to order'}</small></span>
               <div className="stepper">
                 <button onClick={() => setQty(field, option.id, -1)} disabled={qty === 0}>−</button>
                 <span>{qty}</span>
-                <button onClick={() => setQty(field, option.id, 1)}>+</button>
+                <button onClick={() => setQty(field, option.id, 1)} disabled={!canOrderModifier(option) || qty >= 10} aria-label={`Add ${option.name}`}>+</button>
               </div>
             </div>
           );
@@ -480,7 +564,7 @@ function CustomizeBody({ draft, setDraft, data }: { draft: Draft; setDraft: (dra
           <legend>Single or dozen</legend>
           <div className="chip-row">
             <button className={draft.variant === 'single' ? 'chip active' : 'chip'} onClick={() => setDraft({ ...draft, variant: 'single' })}>Single {money(item.priceCents)}</button>
-            <button className={draft.variant === 'dozen' ? 'chip active' : 'chip'} onClick={() => setDraft({ ...draft, variant: 'dozen' })}>Dozen {money(item.dozenPriceCents)}</button>
+            <button disabled={!canOrderItem(item, 'dozen')} className={draft.variant === 'dozen' ? 'chip active' : 'chip'} onClick={() => setDraft({ ...draft, variant: 'dozen' })}>Dozen {money(item.dozenPriceCents)}</button>
           </div>
         </fieldset>
       )}
